@@ -1501,8 +1501,8 @@ pixGenerateJpegData(PIX     *pixs,
                     l_int32  quality)
 {
 l_int32       d;
-char         *fname;
-L_COMP_DATA  *cid;
+l_uint8      *data;
+size_t        size;
 
     if (!pixs)
         return (L_COMP_DATA *)ERROR_PTR("pixs not defined", __func__, NULL);
@@ -1513,19 +1513,10 @@ L_COMP_DATA  *cid;
         return (L_COMP_DATA *)ERROR_PTR("pixs not 8, 16 or 32 bpp",
                 __func__, NULL);
 
-        /* Compress to a temp jpeg file */
-    fname = l_makeTempFilename();
-    if (pixWriteJpeg(fname, pixs, quality, 0)) {
-        LEPT_FREE(fname);
+        /* Encode directly into memory; the helper takes ownership. */
+    if (pixWriteMemJpeg(&data, &size, pixs, quality, 0))
         return NULL;
-    }
-
-        /* Generate the data */
-    cid = l_generateJpegData(fname, ascii85flag);
-    if (lept_rmfile(fname) != 0)
-        L_ERROR("temp file %s was not deleted\n", __func__, fname);
-    LEPT_FREE(fname);
-    return cid;
+    return l_generateJpegDataMem(data, size, ascii85flag);
 }
 
 

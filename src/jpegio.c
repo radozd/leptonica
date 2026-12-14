@@ -114,10 +114,8 @@
  *
  *    Compressing to memory and decompressing from memory
  *    ---------------------------------------------------
- *    On systems like Windows without fmemopen() and open_memstream(),
- *    we write data to a temp file and read it back for operations
- *    between pix and compressed-data, such as pixReadMemJpeg() and
- *    pixWriteMemJpeg().
+ *    Memory I/O uses the JPEG source manager and a Leptonica-owned
+ *    destination buffer directly, without temporary files.
  * </pre>
  */
 
@@ -134,6 +132,7 @@
 /* --------------------------------------------*/
 
 #include <setjmp.h>
+#include <limits.h>
 
     /* jconfig.h makes the error of setting
      *   #define HAVE_STDLIB_H
@@ -142,6 +141,111 @@
      * but we suppress it by undefining the variable. */
 #undef HAVE_STDLIB_H
 #include "jpeglib.h"
+#include "jerror.h"
+
+/* Keep all memory I/O independent of FILE streams. */
+static PIX *pixReadJpegInternal(FILE *fp, const l_uint8 *encoded, size_t size,
+                              l_int32 cmapflag, l_int32 reduction,
+                              l_int32 *pnwarn, l_int32 hint);
+static l_ok readHeaderJpegInternal(FILE *fp, const l_uint8 *encoded,
+                                  size_t size, l_int32 *pw, l_int32 *ph,
+                                  l_int32 *pspp, l_int32 *pycck, l_int32 *pcmyk);
+static l_ok getJpegResolutionInternal(FILE *fp, const l_uint8 *encoded,
+                                     size_t size, l_int32 *pxres, l_int32 *pyres);
+static l_ok getJpegCommentInternal(FILE *fp, const l_uint8 *encoded,
+                                  size_t size, l_uint8 **pcomment);
+static l_ok pixWriteJpegInternal(FILE *fp, l_uint8 **pdata, size_t *psize,
+                               PIX *pixs, l_int32 quality, l_int32 progressive);
+
+struct jpeg_read_state {
+    PIX *pix;
+    JSAMPROW rowbuffer;
+};
+
+struct lept_jpeg_destination {
+    struct jpeg_destination_mgr pub;
+    l_uint8 **pdata;  /* Updated on every successful allocation. */
+    size_t *psize;
+    size_t capacity;
+};
+
+static void
+setJpegSource(j_decompress_ptr cinfo, FILE *fp,
+              const l_uint8 *encoded, size_t size)
+{
+    if (fp) {
+        jpeg_stdio_src(cinfo, fp);
+    } else {
+#if JPEG_LIB_VERSION >= 90 && !defined(LIBJPEG_TURBO_VERSION)
+        jpeg_mem_src(cinfo, encoded, size);
+#else
+        if (size > ULONG_MAX)
+            ERREXIT(cinfo, JERR_BUFFER_SIZE);
+        jpeg_mem_src(cinfo, encoded, (unsigned long)size);
+#endif
+    }
+}
+
+static void
+initJpegDestination(j_compress_ptr cinfo)
+{
+    struct lept_jpeg_destination *dest =
+        (struct lept_jpeg_destination *)cinfo->dest;
+
+    dest->capacity = 16384;
+    *dest->pdata = (l_uint8 *)LEPT_MALLOC(dest->capacity + 1);
+    if (!*dest->pdata)
+        ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 10);
+    dest->pub.next_output_byte = *dest->pdata;
+    dest->pub.free_in_buffer = dest->capacity;
+}
+
+static boolean
+growJpegDestination(j_compress_ptr cinfo)
+{
+    struct lept_jpeg_destination *dest =
+        (struct lept_jpeg_destination *)cinfo->dest;
+    size_t capacity = dest->capacity;
+    size_t newcapacity;
+    l_uint8 *buffer;
+
+    if (capacity > ((size_t)-1 - 1) / 2)
+        ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 10);
+    newcapacity = 2 * capacity;
+    buffer = (l_uint8 *)LEPT_REALLOC(*dest->pdata, newcapacity + 1);
+    if (!buffer)
+        ERREXIT1(cinfo, JERR_OUT_OF_MEMORY, 10);
+    *dest->pdata = buffer;
+    dest->capacity = newcapacity;
+    dest->pub.next_output_byte = buffer + capacity;
+    dest->pub.free_in_buffer = newcapacity - capacity;
+    return TRUE;
+}
+
+static void
+finishJpegDestination(j_compress_ptr cinfo)
+{
+    struct lept_jpeg_destination *dest =
+        (struct lept_jpeg_destination *)cinfo->dest;
+
+    *dest->psize = dest->capacity - dest->pub.free_in_buffer;
+    (*dest->pdata)[*dest->psize] = 0;  /* Preserve the trailing sentinel. */
+}
+
+static void
+setJpegDestination(j_compress_ptr cinfo, l_uint8 **pdata, size_t *psize)
+{
+    struct lept_jpeg_destination *dest =
+        (struct lept_jpeg_destination *)(*cinfo->mem->alloc_small)(
+            (j_common_ptr)cinfo, JPOOL_PERMANENT, sizeof(*dest));
+
+    dest->pub.init_destination = initJpegDestination;
+    dest->pub.empty_output_buffer = growJpegDestination;
+    dest->pub.term_destination = finishJpegDestination;
+    dest->pdata = pdata;
+    dest->psize = psize;
+    cinfo->dest = &dest->pub;
+}
 
 static void jpeg_error_catch_all_1(j_common_ptr cinfo);
 static void jpeg_error_catch_all_2(j_common_ptr cinfo);
@@ -268,21 +372,30 @@ pixReadStreamJpeg(FILE     *fp,
                   l_int32  *pnwarn,
                   l_int32   hint)
 {
+    return pixReadJpegInternal(fp, NULL, 0, cmapflag, reduction, pnwarn, hint);
+}
+
+
+static PIX *
+pixReadJpegInternal(FILE *fp, const l_uint8 *encoded, size_t size,
+                    l_int32 cmapflag, l_int32 reduction, l_int32 *pnwarn,
+                    l_int32 hint)
+{
 l_int32                        cyan, yellow, magenta, black, nwarn;
 l_int32                        i, j, k, rval, gval, bval;
 l_int32                        nlinesread, abort_on_warning;
 l_int32                        w, h, wpl, spp, ncolors, cindex, ycck, cmyk;
 l_uint32                      *data;
 l_uint32                      *line, *ppixel;
-JSAMPROW                       rowbuffer;
-PIX                           *pix;
+struct jpeg_read_state        *state;
+PIX                           *result;
 PIXCMAP                       *cmap;
 struct jpeg_decompress_struct  cinfo = { 0 };
 struct jpeg_error_mgr          jerr = { 0 };
 jmp_buf                        jmpbuf;  /* must be local to the function */
 
     if (pnwarn) *pnwarn = 0;
-    if (!fp)
+    if (!fp && (!encoded || size == 0))
         return (PIX *)ERROR_PTR("fp not defined", __func__, NULL);
     if (cmapflag != 0 && cmapflag != 1)
         cmapflag = 0;  /* default */
@@ -292,24 +405,25 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
     if (BITS_IN_JSAMPLE != 8)  /* set in jmorecfg.h */
         return (PIX *)ERROR_PTR("BITS_IN_JSAMPLE != 8", __func__, NULL);
 
-    rewind(fp);
-    pix = NULL;
-    rowbuffer = NULL;
+    if (fp) rewind(fp);
+    state = (struct jpeg_read_state *)LEPT_CALLOC(1, sizeof(*state));
+    if (!state)
+        return (PIX *)ERROR_PTR("state not made", __func__, NULL);
 
         /* Modify the jpeg error handling to catch fatal errors  */
     cinfo.err = jpeg_std_error(&jerr);
     jerr.error_exit = jpeg_error_catch_all_1;
     cinfo.client_data = (void *)&jmpbuf;
     if (setjmp(jmpbuf)) {
-        jpeg_destroy_decompress(&cinfo);
-        pixDestroy(&pix);
-        LEPT_FREE(rowbuffer);
+        pixDestroy(&state->pix);
+        LEPT_FREE(state->rowbuffer);
+        LEPT_FREE(state);
         return (PIX *)ERROR_PTR("internal jpeg error", __func__, NULL);
     }
 
         /* Initialize jpeg structs for decompression */
     jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
+    setJpegSource(&cinfo, fp, encoded, size);
     jpeg_read_header(&cinfo, TRUE);
     cinfo.scale_denom = reduction;
     cinfo.scale_num = 1;
@@ -329,24 +443,26 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
     cmyk = (cinfo.jpeg_color_space == JCS_CMYK && spp == 4 && cmapflag == 0);
     if (spp != 1 && spp != 3 && !ycck && !cmyk) {
         jpeg_destroy_decompress(&cinfo);
+        LEPT_FREE(state);
         return (PIX *)ERROR_PTR("spp must be 1 or 3, or YCCK or CMYK",
                                 __func__, NULL);
     }
     if ((spp == 3 && cmapflag == 0) || ycck || cmyk) {  /* rgb or 4 bpp color */
-        rowbuffer = (JSAMPROW)LEPT_CALLOC(sizeof(JSAMPLE), (size_t)spp * w);
-        pix = pixCreate(w, h, 32);
+        state->rowbuffer = (JSAMPROW)LEPT_CALLOC((size_t)spp * w, sizeof(JSAMPLE));
+        state->pix = pixCreate(w, h, 32);
     } else {  /* 8 bpp gray or colormapped */
-        rowbuffer = (JSAMPROW)LEPT_CALLOC(sizeof(JSAMPLE), w);
-        pix = pixCreate(w, h, 8);
+        state->rowbuffer = (JSAMPROW)LEPT_CALLOC(w, sizeof(JSAMPLE));
+        state->pix = pixCreate(w, h, 8);
     }
-    if (!rowbuffer || !pix) {
-        LEPT_FREE(rowbuffer);
-        rowbuffer = NULL;
-        pixDestroy(&pix);
+    if (!state->rowbuffer || !state->pix) {
+        LEPT_FREE(state->rowbuffer);
+        state->rowbuffer = NULL;
+        pixDestroy(&state->pix);
         jpeg_destroy_decompress(&cinfo);
+        LEPT_FREE(state);
         return (PIX *)ERROR_PTR("rowbuffer or pix not made", __func__, NULL);
     }
-    pixSetInputFormat(pix, IFF_JFIF_JPEG);
+    pixSetInputFormat(state->pix, IFF_JFIF_JPEG);
 
         /* Initialize decompression.
          * Set up a colormap for color quantization if requested.
@@ -375,11 +491,11 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
                 bval = cinfo.colormap[2][cindex];
                 pixcmapAddColor(cmap, rval, gval, bval);
             }
-            pixSetColormap(pix, cmap);
+            pixSetColormap(state->pix, cmap);
         }
     }
-    wpl  = pixGetWpl(pix);
-    data = pixGetData(pix);
+    wpl  = pixGetWpl(state->pix);
+    data = pixGetData(state->pix);
 
         /* Decompress.  It appears that jpeg_read_scanlines() always
          * returns 1 when you ask for one scanline, but we test anyway.
@@ -392,16 +508,17 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
          * the (possibly corrupted) image. */
     abort_on_warning = (hint & L_JPEG_CONTINUE_WITH_BAD_DATA) ? 0 : 1;
     for (i = 0; i < h; i++) {
-        nlinesread = jpeg_read_scanlines(&cinfo, &rowbuffer, (JDIMENSION)1);
+        nlinesread = jpeg_read_scanlines(&cinfo, &state->rowbuffer, (JDIMENSION)1);
         nwarn = cinfo.err->num_warnings;
         if (nlinesread == 0 || (abort_on_warning && nwarn > 0)) {
             L_ERROR("read error at scanline %d; nwarn = %d\n",
                     __func__, i, nwarn);
-            pixDestroy(&pix);
+            pixDestroy(&state->pix);
             jpeg_destroy_decompress(&cinfo);
-            LEPT_FREE(rowbuffer);
-            rowbuffer = NULL;
+            LEPT_FREE(state->rowbuffer);
+            state->rowbuffer = NULL;
             if (pnwarn) *pnwarn = nwarn;
+            LEPT_FREE(state);
             return (PIX *)ERROR_PTR("bad data", __func__, NULL);
         }
 
@@ -410,9 +527,9 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
             ppixel = data + i * wpl;
             if (spp == 3) {
                 for (j = k = 0; j < w; j++) {
-                    SET_DATA_BYTE(ppixel, COLOR_RED, rowbuffer[k++]);
-                    SET_DATA_BYTE(ppixel, COLOR_GREEN, rowbuffer[k++]);
-                    SET_DATA_BYTE(ppixel, COLOR_BLUE, rowbuffer[k++]);
+                    SET_DATA_BYTE(ppixel, COLOR_RED, state->rowbuffer[k++]);
+                    SET_DATA_BYTE(ppixel, COLOR_GREEN, state->rowbuffer[k++]);
+                    SET_DATA_BYTE(ppixel, COLOR_BLUE, state->rowbuffer[k++]);
                     ppixel++;
                 }
             } else {
@@ -438,10 +555,10 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
                        the K, we have to invert again.  The results
                        must be clipped to [0 ... 255]. */
                 for (j = k = 0; j < w; j++) {
-                    cyan = rowbuffer[k++];
-                    magenta = rowbuffer[k++];
-                    yellow = rowbuffer[k++];
-                    black = rowbuffer[k++];
+                    cyan = state->rowbuffer[k++];
+                    magenta = state->rowbuffer[k++];
+                    yellow = state->rowbuffer[k++];
+                    black = state->rowbuffer[k++];
                     if (cinfo.saw_Adobe_marker) {
                         rval = (black * cyan) / 255;
                         gval = (black * magenta) / 255;
@@ -461,18 +578,18 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
         } else {    /* 8 bpp grayscale or colormapped pix */
             line = data + i * wpl;
             for (j = 0; j < w; j++)
-                SET_DATA_BYTE(line, j, rowbuffer[j]);
+                SET_DATA_BYTE(line, j, state->rowbuffer[j]);
         }
     }
 
         /* If the pixel density is neither 1 nor 2, it may not be defined.
          * In that case, don't set the resolution.  */
     if (cinfo.density_unit == 1) {  /* pixels per inch */
-        pixSetXRes(pix, cinfo.X_density);
-        pixSetYRes(pix, cinfo.Y_density);
+        pixSetXRes(state->pix, cinfo.X_density);
+        pixSetYRes(state->pix, cinfo.Y_density);
     } else if (cinfo.density_unit == 2) {  /* pixels per centimeter */
-        pixSetXRes(pix, (l_int32)((l_float32)cinfo.X_density * 2.54 + 0.5));
-        pixSetYRes(pix, (l_int32)((l_float32)cinfo.Y_density * 2.54 + 0.5));
+        pixSetXRes(state->pix, (l_int32)((l_float32)cinfo.X_density * 2.54 + 0.5));
+        pixSetYRes(state->pix, (l_int32)((l_float32)cinfo.Y_density * 2.54 + 0.5));
     }
 
     if (cinfo.output_components != spp)
@@ -481,12 +598,14 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
 
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
-    LEPT_FREE(rowbuffer);
-    rowbuffer = NULL;
+    LEPT_FREE(state->rowbuffer);
+    state->rowbuffer = NULL;
     if (pnwarn) *pnwarn = nwarn;
     if (nwarn > 0)
         L_WARNING("%d warning(s) of bad data\n", __func__, nwarn);
-    return pix;
+    result = state->pix;
+    LEPT_FREE(state);
+    return result;
 }
 
 
@@ -552,6 +671,15 @@ freadHeaderJpeg(FILE     *fp,
                 l_int32  *pycck,
                 l_int32  *pcmyk)
 {
+    return readHeaderJpegInternal(fp, NULL, 0, pw, ph, pspp, pycck, pcmyk);
+}
+
+
+static l_ok
+readHeaderJpegInternal(FILE *fp, const l_uint8 *encoded, size_t size,
+                       l_int32 *pw, l_int32 *ph, l_int32 *pspp,
+                       l_int32 *pycck, l_int32 *pcmyk)
+{
 l_int32                        spp, w, h;
 struct jpeg_decompress_struct  cinfo = { 0 };
 struct jpeg_error_mgr          jerr = { 0 };
@@ -562,12 +690,12 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
     if (pspp) *pspp = 0;
     if (pycck) *pycck = 0;
     if (pcmyk) *pcmyk = 0;
-    if (!fp)
+    if (!fp && (!encoded || size == 0))
         return ERROR_INT("stream not defined", __func__, 1);
     if (!pw && !ph && !pspp && !pycck && !pcmyk)
         return ERROR_INT("no results requested", __func__, 1);
 
-    rewind(fp);
+    if (fp) rewind(fp);
 
         /* Modify the jpeg error handling to catch fatal errors  */
     cinfo.err = jpeg_std_error(&jerr);
@@ -578,7 +706,7 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
 
         /* Initialize the jpeg structs for reading the header */
     jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
+    setJpegSource(&cinfo, fp, encoded, size);
     jpeg_read_header(&cinfo, TRUE);
     jpeg_calc_output_dimensions(&cinfo);
     spp = cinfo.out_color_components;
@@ -586,7 +714,7 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
     h = cinfo.output_height;
     if (w < 1 || h < 1 || spp < 1 || spp > 4) {
         jpeg_destroy_decompress(&cinfo);
-        rewind(fp);
+        if (fp) rewind(fp);
         return ERROR_INT("bad jpeg image parameters", __func__, 1);
     }
 
@@ -599,7 +727,7 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
         (cinfo.jpeg_color_space == JCS_CMYK && spp == 4);
 
     jpeg_destroy_decompress(&cinfo);
-    rewind(fp);
+    if (fp) rewind(fp);
     return 0;
 }
 
@@ -623,6 +751,14 @@ fgetJpegResolution(FILE     *fp,
                    l_int32  *pxres,
                    l_int32  *pyres)
 {
+    return getJpegResolutionInternal(fp, NULL, 0, pxres, pyres);
+}
+
+
+static l_ok
+getJpegResolutionInternal(FILE *fp, const l_uint8 *encoded, size_t size,
+                          l_int32 *pxres, l_int32 *pyres)
+{
 struct jpeg_decompress_struct  cinfo = { 0 };
 struct jpeg_error_mgr          jerr = { 0 };
 jmp_buf                        jmpbuf;  /* must be local to the function */
@@ -631,10 +767,10 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
     if (pyres) *pyres = 0;
     if (!pxres || !pyres)
         return ERROR_INT("&xres and &yres not both defined", __func__, 1);
-    if (!fp)
+    if (!fp && (!encoded || size == 0))
         return ERROR_INT("stream not opened", __func__, 1);
 
-    rewind(fp);
+    if (fp) rewind(fp);
 
         /* Modify the jpeg error handling to catch fatal errors  */
     cinfo.err = jpeg_std_error(&jerr);
@@ -645,7 +781,7 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
 
         /* Initialize the jpeg structs for reading the header */
     jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
+    setJpegSource(&cinfo, fp, encoded, size);
     jpeg_read_header(&cinfo, TRUE);
 
         /* It is common for the input resolution to be omitted from the
@@ -659,7 +795,7 @@ jmp_buf                        jmpbuf;  /* must be local to the function */
     }
 
     jpeg_destroy_decompress(&cinfo);
-    rewind(fp);
+    if (fp) rewind(fp);
     return 0;
 }
 
@@ -680,38 +816,51 @@ l_int32
 fgetJpegComment(FILE      *fp,
                 l_uint8  **pcomment)
 {
+    return getJpegCommentInternal(fp, NULL, 0, pcomment);
+}
+
+
+static l_ok
+getJpegCommentInternal(FILE *fp, const l_uint8 *encoded, size_t size,
+                        l_uint8 **pcomment)
+{
 struct jpeg_decompress_struct  cinfo = { 0 };
 struct jpeg_error_mgr          jerr = { 0 };
-struct callback_data           cb_data = { 0 };  /* contains local jmp_buf */
+struct callback_data          *cb_data;
 
     if (!pcomment)
         return ERROR_INT("&comment not defined", __func__, 1);
     *pcomment = NULL;
-    if (!fp)
+    if (!fp && (!encoded || size == 0))
         return ERROR_INT("stream not opened", __func__, 1);
 
-    rewind(fp);
+    if (fp) rewind(fp);
+    cb_data = (struct callback_data *)LEPT_CALLOC(1, sizeof(*cb_data));
+    if (!cb_data)
+        return ERROR_INT("callback data not made", __func__, 1);
 
         /* Modify the jpeg error handling to catch fatal errors  */
     cinfo.err = jpeg_std_error(&jerr);
     jerr.error_exit = jpeg_error_catch_all_2;
-    cb_data.comment = NULL;
-    cinfo.client_data = (void *)&cb_data;
-    if (setjmp(cb_data.jmpbuf)) {
-        LEPT_FREE(cb_data.comment);
+    cb_data->comment = NULL;
+    cinfo.client_data = (void *)cb_data;
+    if (setjmp(cb_data->jmpbuf)) {
+        LEPT_FREE(cb_data->comment);
+        LEPT_FREE(cb_data);
         return ERROR_INT("internal jpeg error", __func__, 1);
     }
 
         /* Initialize the jpeg structs for reading the header */
     jpeg_create_decompress(&cinfo);
     jpeg_set_marker_processor(&cinfo, JPEG_COM, jpeg_comment_callback);
-    jpeg_stdio_src(&cinfo, fp);
+    setJpegSource(&cinfo, fp, encoded, size);
     jpeg_read_header(&cinfo, TRUE);
 
         /* Save the result */
-    *pcomment = cb_data.comment;
     jpeg_destroy_decompress(&cinfo);
-    rewind(fp);
+    *pcomment = cb_data->comment;
+    LEPT_FREE(cb_data);
+    if (fp) rewind(fp);
     return 0;
 }
 
@@ -793,9 +942,17 @@ pixWriteStreamJpeg(FILE    *fp,
                    l_int32  quality,
                    l_int32  progressive)
 {
+    return pixWriteJpegInternal(fp, NULL, NULL, pixs, quality, progressive);
+}
+
+
+static l_ok
+pixWriteJpegInternal(FILE *fp, l_uint8 **pdata, size_t *psize, PIX *pixs,
+                     l_int32 quality, l_int32 progressive)
+{
 l_int32                      xres, yres;
 l_int32                      i, j, k;
-l_int32                      w, h, d, wpl, spp, colorflag, rowsamples;
+l_int32                      w, h, d, wpl, colorflag, rowsamples;
 l_uint32                    *ppixel, *line, *data;
 JSAMPROW                     rowbuffer;
 PIX                         *pix, *pix1;
@@ -804,7 +961,7 @@ struct jpeg_error_mgr        jerr = { 0 };
 char                        *text;
 jmp_buf                      jmpbuf;  /* must be local to the function */
 
-    if (!fp)
+    if (!fp && (!pdata || !psize))
         return ERROR_INT("stream not open", __func__, 1);
     if (!pixs)
         return ERROR_INT("pixs not defined", __func__, 1);
@@ -848,8 +1005,18 @@ jmp_buf                      jmpbuf;  /* must be local to the function */
     }
     pixSetPadBits(pix, 0);
 
-    rewind(fp);
-    rowbuffer = NULL;
+    if (w <= 0 || h <= 0 || w > JPEG_MAX_DIMENSION || h > JPEG_MAX_DIMENSION) {
+        pixDestroy(&pix);
+        return ERROR_INT("invalid jpeg dimensions", __func__, 1);
+    }
+    if (fp) rewind(fp);
+    /* Allocate before setjmp so cleanup variables remain valid on error. */
+    rowsamples = (d == 8 ? 1 : 3) * w;
+    rowbuffer = (JSAMPROW)LEPT_CALLOC(rowsamples, sizeof(JSAMPLE));
+    if (!rowbuffer) {
+        pixDestroy(&pix);
+        return ERROR_INT("calloc fail for rowbuffer", __func__, 1);
+    }
 
         /* Modify the jpeg error handling to catch fatal errors  */
     cinfo.err = jpeg_std_error(&jerr);
@@ -858,12 +1025,20 @@ jmp_buf                      jmpbuf;  /* must be local to the function */
     if (setjmp(jmpbuf)) {
         LEPT_FREE(rowbuffer);
         pixDestroy(&pix);
+        if (!fp) {
+            LEPT_FREE(*pdata);
+            *pdata = NULL;
+            *psize = 0;
+        }
         return ERROR_INT("internal jpeg error", __func__, 1);
     }
 
         /* Initialize the jpeg structs for compression */
     jpeg_create_compress(&cinfo);
-    jpeg_stdio_dest(&cinfo, fp);
+    if (fp)
+        jpeg_stdio_dest(&cinfo, fp);
+    else
+        setJpegDestination(&cinfo, pdata, psize);
     cinfo.image_width  = w;
     cinfo.image_height = h;
 
@@ -907,7 +1082,7 @@ jmp_buf                      jmpbuf;  /* must be local to the function */
          * The standard subsampling is written as 4:2:0.
          * We allow high quality where there is no subsampling on the
          * chroma channels: denoted as 4:4:4.  */
-    if (pixs->special == L_NO_CHROMA_SAMPLING_JPEG) {
+    if (colorflag && pixs->special == L_NO_CHROMA_SAMPLING_JPEG) {
         cinfo.comp_info[0].h_samp_factor = 1;
         cinfo.comp_info[0].v_samp_factor = 1;
         cinfo.comp_info[1].h_samp_factor = 1;
@@ -924,18 +1099,9 @@ jmp_buf                      jmpbuf;  /* must be local to the function */
         if (strlen(text) > 65433) {
             L_WARNING("text is %zu bytes; clipping to 65433\n",
                    __func__, strlen(text));
-            text[65433] = '\0';
         }
-        jpeg_write_marker(&cinfo, JPEG_COM, (const JOCTET *)text, strlen(text));
-    }
-
-        /* Allocate row buffer */
-    spp = cinfo.input_components;
-    rowsamples = spp * w;
-    if ((rowbuffer = (JSAMPROW)LEPT_CALLOC(sizeof(JSAMPLE), rowsamples))
-        == NULL) {
-        pixDestroy(&pix);
-        return ERROR_INT("calloc fail for rowbuffer", __func__, 1);
+        jpeg_write_marker(&cinfo, JPEG_COM, (const JOCTET *)text,
+                          (unsigned int)L_MIN(strlen(text), 65433));
     }
 
     data = pixGetData(pix);
@@ -990,7 +1156,7 @@ jmp_buf                      jmpbuf;  /* must be local to the function */
  *
  * <pre>
  * Notes:
- *      (1) The %size byte of %data must be a null character.
+ *      (1) The input buffer need not be null-terminated.
  *      (2) The only hint flag so far is L_JPEG_READ_LUMINANCE,
  *          given in the enum in imageio.h.
  *      (3) See pixReadJpeg() for usage.
@@ -1004,26 +1170,14 @@ pixReadMemJpeg(const l_uint8  *data,
                l_int32        *pnwarn,
                l_int32         hint)
 {
-l_int32   ret;
 l_uint8  *comment;
-FILE     *fp;
 PIX      *pix;
 
-    if (pnwarn) *pnwarn = 0;
-    if (!data)
-        return (PIX *)ERROR_PTR("data not defined", __func__, NULL);
-
-    if ((fp = fopenReadFromMemory(data, size)) == NULL)
-        return (PIX *)ERROR_PTR("stream not opened", __func__, NULL);
-    pix = pixReadStreamJpeg(fp, cmflag, reduction, pnwarn, hint);
-    if (pix) {
-        ret = fgetJpegComment(fp, &comment);
-        if (!ret && comment) {
-            pixSetText(pix, (char *)comment);
-            LEPT_FREE(comment);
-        }
+    pix = pixReadJpegInternal(NULL, data, size, cmflag, reduction, pnwarn, hint);
+    if (pix && !getJpegCommentInternal(NULL, data, size, &comment) && comment) {
+        pixSetText(pix, (char *)comment);
+        LEPT_FREE(comment);
     }
-    fclose(fp);
     if (!pix) L_ERROR("pix not read\n", __func__);
     return pix;
 }
@@ -1050,24 +1204,7 @@ readHeaderMemJpeg(const l_uint8  *data,
                   l_int32        *pycck,
                   l_int32        *pcmyk)
 {
-l_int32  ret;
-FILE    *fp;
-
-    if (pw) *pw = 0;
-    if (ph) *ph = 0;
-    if (pspp) *pspp = 0;
-    if (pycck) *pycck = 0;
-    if (pcmyk) *pcmyk = 0;
-    if (!data)
-        return ERROR_INT("data not defined", __func__, 1);
-    if (!pw && !ph && !pspp && !pycck && !pcmyk)
-        return ERROR_INT("no results requested", __func__, 1);
-
-    if ((fp = fopenReadFromMemory(data, size)) == NULL)
-        return ERROR_INT("stream not opened", __func__, 1);
-    ret = freadHeaderJpeg(fp, pw, ph, pspp, pycck, pcmyk);
-    fclose(fp);
-    return ret;
+    return readHeaderJpegInternal(NULL, data, size, pw, ph, pspp, pycck, pcmyk);
 }
 
 
@@ -1086,20 +1223,17 @@ readResolutionMemJpeg(const l_uint8  *data,
                       l_int32        *pxres,
                       l_int32        *pyres)
 {
-l_int32  ret;
-FILE    *fp;
+l_int32 xres, yres, ret;
 
     if (pxres) *pxres = 0;
     if (pyres) *pyres = 0;
-    if (!data)
-        return ERROR_INT("data not defined", __func__, 1);
     if (!pxres && !pyres)
         return ERROR_INT("no results requested", __func__, 1);
-
-    if ((fp = fopenReadFromMemory(data, size)) == NULL)
-        return ERROR_INT("stream not opened", __func__, 1);
-    ret = fgetJpegResolution(fp, pxres, pyres);
-    fclose(fp);
+    ret = getJpegResolutionInternal(NULL, data, size, &xres, &yres);
+    if (!ret) {
+        if (pxres) *pxres = xres;
+        if (pyres) *pyres = yres;
+    }
     return ret;
 }
 
@@ -1127,40 +1261,11 @@ pixWriteMemJpeg(l_uint8  **pdata,
                 l_int32    quality,
                 l_int32    progressive)
 {
-l_int32  ret;
-FILE    *fp;
-
     if (pdata) *pdata = NULL;
     if (psize) *psize = 0;
-    if (!pdata)
-        return ERROR_INT("&data not defined", __func__, 1 );
-    if (!psize)
-        return ERROR_INT("&size not defined", __func__, 1 );
-    if (!pix)
-        return ERROR_INT("&pix not defined", __func__, 1 );
-
-#if HAVE_FMEMOPEN
-    if ((fp = open_memstream((char **)pdata, psize)) == NULL)
-        return ERROR_INT("stream not opened", __func__, 1);
-    ret = pixWriteStreamJpeg(fp, pix, quality, progressive);
-    fputc('\0', fp);
-    fclose(fp);
-    if (*psize > 0) *psize = *psize - 1;
-#else
-    L_INFO("no fmemopen API --> work-around: write to temp file\n", __func__);
-  #ifdef _WIN32
-    if ((fp = fopenWriteWinTempfile()) == NULL)
-        return ERROR_INT("tmpfile stream not opened", __func__, 1);
-  #else
-    if ((fp = tmpfile()) == NULL)
-        return ERROR_INT("tmpfile stream not opened", __func__, 1);
-  #endif  /* _WIN32 */
-    ret = pixWriteStreamJpeg(fp, pix, quality, progressive);
-    rewind(fp);
-    *pdata = l_binaryReadStream(fp, psize);
-    fclose(fp);
-#endif  /* HAVE_FMEMOPEN */
-    return ret;
+    if (!pdata || !psize)
+        return ERROR_INT("output not defined", __func__, 1);
+    return pixWriteJpegInternal(NULL, pdata, psize, pix, quality, progressive);
 }
 
 
